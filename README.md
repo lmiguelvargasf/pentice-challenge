@@ -118,10 +118,11 @@ OpenAI Codex read the brief, proposed the delivery assumptions, set up the
 repository, wrote the FastAPI service, tests and README, and ran the checks.
 The project owner chose FastAPI, ruled out databases and specified the failure
 scenarios and delivery priorities. Codex used the local package cache and
-tested a forced Uvicorn process restart after losing an ACK.
+tested a forced Uvicorn process restart after losing an ACK. ChatGPT's Skydive assisted with reviewing the brief, directing Codex, manually testing the running API, and preparing a demo guide.
 
 ## TIME SPENT
 
 About 6 minutes of measured Codex time for implementation, testing and
 documentation through the local checks (16:20:48–16:26:54 UTC). This excludes
 publication. The earlier brief review and empty repository setup were untimed.
+About 46 minutes elapsed from the initial challenge request to the completion of the later manual checks. This includes pauses and other activity; total active work time was not measured.
