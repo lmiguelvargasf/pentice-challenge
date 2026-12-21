@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pydantic import ValidationError
 
 from .bookings import Booking, Bookings
+from .checklist import Checklist
 from .events import log_event
 from .guest import Ack, Confirmation, SimulatedGuests
 from .storage import JsonFile
@@ -99,7 +100,11 @@ class DeliveryWorker:
     async def _send_and_acknowledge(self, code: str, booking: Booking) -> str | None:
         """Return a retry reason unless the matching ACK is durable."""
         message = Confirmation(
-            reservationId=booking.reservation_id, confirmationCode=code
+            reservationId=booking.reservation_id,
+            confirmationCode=code,
+            checklist=Checklist(details=booking.pre_arrival)
+            if booking.pre_arrival
+            else None,
         )
         try:
             async with asyncio.timeout(5):

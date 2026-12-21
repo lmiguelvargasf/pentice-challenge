@@ -1,5 +1,6 @@
 import secrets
 import string
+from datetime import datetime
 from typing import Annotated, Any
 
 from pydantic import (
@@ -10,6 +11,8 @@ from pydantic import (
     StringConstraints,
     model_validator,
 )
+
+from .checklist import Item, PreArrival, Progress
 
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]{5}$")]
 Guest = Annotated[
@@ -25,6 +28,7 @@ class Booking(BaseModel):
 
     reservation_id: ReservationId = Field(alias="reservationId")
     guest: Guest
+    pre_arrival: PreArrival | None = Field(default=None, alias="preArrival")
 
 
 class DeliveryStatus(BaseModel):
@@ -38,6 +42,21 @@ class DeliveryStatus(BaseModel):
 class Record(BaseModel):
     booking: Booking
     delivery: DeliveryStatus = Field(default_factory=DeliveryStatus)
+    reported: set[Item] = Field(default_factory=set)
+
+    def progress(self, now: datetime) -> Progress | None:
+        details = self.booking.pre_arrival
+        if details is None:
+            return None
+        outstanding = [item for item in Item if item not in self.reported]
+        return Progress(
+            reservationId=self.booking.reservation_id,
+            dueAt=details.due_at,
+            deliveryAcknowledged=self.delivery.acknowledged,
+            selfReported=[item for item in Item if item in self.reported],
+            outstanding=outstanding,
+            overdue=bool(outstanding) and now >= details.due_at,
+        )
 
     @model_validator(mode="before")
     @classmethod
@@ -80,8 +99,12 @@ class Bookings(BaseModel):
     def add(self, booking: Booking) -> bool:
         existing = self.find(booking.reservation_id)
         if existing:
-            if existing.booking != booking:
-                raise ReservationConflict
+            if existing.booking.guest != booking.guest:
+                raise ReservationConflict("Reservation belongs to another guest")
+            if existing.booking.pre_arrival != booking.pre_arrival:
+                raise ReservationConflict(
+                    "Reservation has different pre-arrival details"
+                )
             return False
 
         # Allocation and insertion happen in the same file transaction.

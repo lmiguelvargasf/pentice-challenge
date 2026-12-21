@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, Field
 
 from .bookings import Code, Guest, ReservationId
+from .checklist import Checklist
 from .events import log_event
 from .storage import JsonFile
 
@@ -10,6 +11,7 @@ from .storage import JsonFile
 class Confirmation(BaseModel):
     reservation_id: ReservationId = Field(alias="reservationId")
     confirmation_code: Code = Field(alias="confirmationCode")
+    checklist: Checklist | None = None
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,11 @@ FastAPI accepts a booking, saves a five-character code, and delivers it to a
 simulated guest inbox. The POST response contains only the booking details.
 The guest acknowledges receipt after saving the message. Everything runs locally.
 
+Bookings can opt into a **simulated pre-arrival checklist**. The same inbox
+message carries the code and reminders. Its ACK confirms receipt only. Guests
+can report which reminders they reviewed, and a host can see what remains.
+**A self-report never proves identity verification, deposit approval or payment.**
+
 ## HOW TO RUN
 
 Use Python 3.12+ and [uv](https://docs.astral.sh/uv/). Run commands from the
@@ -15,10 +20,14 @@ repository root.
 uv run --locked python -u demo.py
 ```
 
-The demo runs the FastAPI app in-process with a temporary directory. It creates
-a booking while the guest is offline, reconnects the device, drops the first ACK
-and restarts the app. It checks that the retry gets an ACK, the inbox still has
-one message, the code resolves and replaying the booking leaves delivery unchanged.
+The demo runs FastAPI in-process with temporary files. It creates a synthetic
+stay while the guest is offline, reconnects the device and drops the first ACK.
+The guest marks the ID reminder reviewed before the app restarts. The retry
+gets an ACK, the inbox still has one message, the code resolves and replaying
+the booking preserves progress. The demo sets the deadline one minute in the
+past so the host sees three overdue items. Reporting those items reviewed
+clears the follow-up list.
+
 It prints progress to stdout and JSON events to stderr. No running server or
 network connection is needed once dependencies are installed.
 
@@ -51,6 +60,50 @@ Delivery happens in the background. If the inbox is still empty, read it again.
 For an inbox entry like `{"reservationId":"R123","confirmationCode":"a2b34"}`,
 use the actual code in `curl "$base/a2b34"` to retrieve the booking.
 An unknown code returns 404. Malformed codes and invalid request bodies return 422.
+
+### Try the optional pre-arrival checklist
+
+Include `preArrival` at creation to supply times, a review deadline and a
+simulated host chat alias for this stay. The values below are fictional.
+Omitting the object preserves the original booking and inbox responses.
+
+```sh
+curl -i -X POST "$base/bookings" -H 'Content-Type: application/json' \
+  -d '{
+    "reservationId": "R789",
+    "guest": "lee@example.com",
+    "preArrival": {
+      "checkInAt": "2032-06-18T16:00:00-04:00",
+      "checkOutAt": "2032-06-21T10:00:00-04:00",
+      "dueAt": "2032-06-18T10:00:00-04:00",
+      "hostContact": "demo-desk"
+    }
+  }'
+curl -s "$base/simulation/inbox?guest=lee%40example.com"
+```
+
+Once the message appears, inspect `checklist.details` and `checklist.reminders`.
+The four item IDs are `checkIn`, `idReminder`, `depositReminder` and `hostContact`.
+The ID and deposit reminders ask guests to check which requirements apply.
+
+```sh
+list="$base/simulation/checklists/R789"
+curl -s "$list?guest=lee%40example.com"
+curl -s -X PUT "$list/items/idReminder?guest=lee%40example.com" \
+  -H 'Content-Type: application/json' -d '{"reviewed":true}'
+curl -s "$base/simulation/host/follow-ups"
+```
+
+The PUT sets the guest's self-report. Repeating it has the same effect.
+Use `{"reviewed":false}` to reopen an item. A different guest, an undelivered
+checklist or a booking without one returns 404. Unknown items, non-boolean
+values and extra report fields return 422.
+
+The host view lists incomplete checklists by earliest deadline, including
+bookings awaiting delivery. Each row shows the reservation ID, deadline,
+`deliveryAcknowledged`, `selfReported`, `outstanding` and `overdue`. All open
+items for a stay become overdue at `now >= dueAt`. The API evaluates this
+when queried. Completing every item removes the row. Reopening one restores it.
 
 ### Inspect delivery
 
@@ -112,6 +165,8 @@ offline guests, missing or incorrect ACKs, restarts, failed writes, corrupt file
 and log contents. One test fails the server's ACK write after the guest has saved
 its message, then restarts the app and checks for duplicates. A controlled clock
 verifies every backoff step, the 30-second cap and that retries never fire early.
+Checklist tests cover old snapshots, guest isolation, repeated and concurrent
+reports, deadline boundaries, input validation and recovery after a lost ACK.
 
 ### Delivery protocol
 
@@ -126,7 +181,7 @@ sequenceDiagram
     A->>B: Save booking, code and pending status
     A-->>C: 201 with booking details only
     W->>B: Record attempt and retry deadline
-    W->>G: Send reservation ID and confirmation code
+    W->>G: Send reservation ID, code and optional checklist
     G->>G: Save one inbox entry for the reservation
     alt ACK arrives
         G-->>W: ACK with reservation ID
@@ -139,6 +194,11 @@ sequenceDiagram
         G-->>W: ACK with reservation ID
     end
     W->>B: Persist ACK and clear retry deadline
+    opt Guest self-report
+        Note over A,G: Available after inbox receipt, even if the ACK is lost
+        G->>A: Mark a reminder reviewed or reopen it
+        A->>B: Save progress separately from the ACK
+    end
 ```
 
 ## ASSUMPTIONS
@@ -148,7 +208,17 @@ sequenceDiagram
   and hyphens. `guest` is a case-sensitive contact identifier of 1–254 characters
   after trimming. Multiple bookings can go to one guest.
 - The first POST returns 201. A replay with the same details returns 200 and
-  leaves delivery state unchanged. A different guest for that ID returns 409.
+  preserves delivery and checklist state. Changing the guest or pre-arrival
+  details for the same reservation returns 409.
+- Each opted-in stay supplies timezone-aware timestamps with
+  `dueAt <= checkInAt < checkOutAt`. Past deadlines allow overdue simulations.
+  The host alias starts with a letter and allows up to 64 ASCII letters, digits,
+  underscores and hyphens. No listing's schedule or policy is assumed.
+- The optional checklist shares the confirmation's retry schedule, ACK and
+  duplicate protection. The inbox message stays fixed. Guest reports live in
+  the booking record so a retry cannot reset progress. An incomplete checklist
+  never causes a resend. A completed checklist cannot stop an unacknowledged
+  delivery from retrying.
 - Codes use five random characters from `a-z` and `0-9`. The allocation check
   and insert share one write lock. After 100 collisions the request fails with
   503 and can be retried. Codes never expire. The `/redoc` route is disabled
@@ -175,9 +245,14 @@ sequenceDiagram
 ## NOT BUILT
 
 - No database, external messaging service, separate guest process or UI.
+- No identity documents, ID verification, deposit processing, payment collection
+  or proof of completion. The simulation accepts a reviewed flag for each item.
+  The host alias and follow-up list are informational. No chat thread, automatic
+  escalation or real guest contact is implemented.
 - No authentication, rate limiting or encryption. Use synthetic data on
-  localhost. Short codes are guessable, and the simulation endpoints expose
-  inboxes and device controls.
+  localhost. The guest query parameter selects a simulated inbox. Anyone with
+  API access can impersonate a guest or inspect host follow-ups. Short codes
+  are guessable.
 - No multi-process coordination, retention policy or large-volume optimization.
   The worker sends sequentially and updates rewrite a whole file. Keep both
   files together. Deleting the inbox removes duplicate protection.
@@ -200,6 +275,11 @@ added the sequence diagram. Codex ran the tests and demo, parsed the Mermaid
 diagram and checked a local Uvicorn log for exposed contacts and codes. All
 checks used the existing environment.
 
+The project owner requested a synthetic pre-arrival checklist inspired by
+guest booking workflows. Codex added optional stay details, shared confirmation
+delivery, independent self-reports and the host follow-up view. Codex also
+extended the tests, demo and documentation and ran the local checks.
+
 ## TIME SPENT
 
 About 6 minutes of measured Codex time for implementation, testing and
@@ -212,3 +292,7 @@ active work time was not measured.
 The five follow-up changes took about 5 minutes of measured Codex time
 (16:48:44–16:53:44 UTC) through implementation, documentation and verification.
 A separate side-chat attempt was stopped after 7 seconds and left no local edits.
+
+For the pre-arrival checklist, 4 minutes 54 seconds elapsed in the Codex
+session from initial inspection through the local test run (17:03:00–17:07:54
+UTC). This measures session time only. Total active work remains unmeasured.

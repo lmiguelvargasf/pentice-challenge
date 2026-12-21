@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,7 +12,33 @@ from httpx import ASGITransport, AsyncClient
 from app.main import create_app
 
 GUEST = "demo@example.com"
-BOOKING = {"reservationId": "DEMO-1", "guest": GUEST}
+
+
+def demo_booking() -> dict:
+    now = datetime.now(UTC)
+
+    def timestamp(offset: timedelta) -> str:
+        return (now + offset).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return {
+        "reservationId": "DEMO-1",
+        "guest": GUEST,
+        "preArrival": {
+            "checkInAt": timestamp(timedelta(days=1)),
+            "checkOutAt": timestamp(timedelta(days=3)),
+            "dueAt": timestamp(timedelta(minutes=-1)),
+            "hostContact": "demo-desk",
+        },
+    }
+
+
+async def review(client: AsyncClient, item: str) -> dict:
+    response = await client.put(
+        f"/simulation/checklists/DEMO-1/items/{item}",
+        params={"guest": GUEST},
+        json={"reviewed": True},
+    )
+    return response.raise_for_status().json()
 
 
 @asynccontextmanager
@@ -44,13 +71,14 @@ async def observe(client: AsyncClient, *, attempts: int, messages: int, ack: boo
 
 
 async def run(directory: Path) -> None:
+    booking = demo_booking()
     async with server(directory) as client:
         offline = await client.put(
             "/simulation/device", json={"guest": GUEST, "online": False}
         )
         offline.raise_for_status()
-        created = await client.post("/bookings", json=BOOKING)
-        assert created.status_code == 201 and created.json() == BOOKING
+        created = await client.post("/bookings", json=booking)
+        assert created.status_code == 201 and created.json() == booking
         print("1. Booking created. The POST response contains no confirmation code.")
 
         pending, _ = await observe(client, attempts=1, messages=0, ack=False)
@@ -67,7 +95,11 @@ async def run(directory: Path) -> None:
             client, attempts=pending["attempts"] + 1, messages=1, ack=False
         )
         assert lost["acknowledgedAt"] is None
-        print("3. Guest online. One message saved, ACK lost. Restarting the app.")
+        assert received[0]["checklist"]["details"] == booking["preArrival"]
+        progress = await review(client, "idReminder")
+        assert progress["selfReported"] == ["idReminder"]
+        assert not progress["deliveryAcknowledged"]
+        print("3. ACK lost. Guest marked the ID reminder reviewed. Restarting the app.")
 
     # A new app and worker share only the two saved snapshots with the first app.
     async with server(directory) as client:
@@ -81,13 +113,25 @@ async def run(directory: Path) -> None:
         )
 
         lookup = await client.get("/" + recovered[0]["confirmationCode"])
-        assert lookup.raise_for_status().json() == BOOKING
-        replay = await client.post("/bookings", json=BOOKING)
-        assert replay.status_code == 200 and replay.json() == BOOKING
+        assert lookup.raise_for_status().json() == booking
+        replay = await client.post("/bookings", json=booking)
+        assert replay.status_code == 200 and replay.json() == booking
         assert await observe(
             client, attempts=done["attempts"], messages=1, ack=True
         ) == (done, received)
         print("5. Code lookup and booking replay passed. No extra delivery.")
+
+        follow_ups = "/simulation/host/follow-ups"
+        (pending,) = (await client.get(follow_ups)).raise_for_status().json()
+        assert pending == {**progress, "deliveryAcknowledged": True}
+        assert pending["overdue"] and len(pending["outstanding"]) == 3
+        print("6. Host still sees three overdue reminders after the ACK.")
+        for item in pending["outstanding"]:
+            await review(client, item)
+        assert (await client.get(follow_ups)).raise_for_status().json() == []
+        print(
+            "7. Guest reported all items reviewed. No ID check or payment took place."
+        )
 
 
 if __name__ == "__main__":
