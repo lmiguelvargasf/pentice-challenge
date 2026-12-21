@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, Field
 
 from .bookings import Code, Guest, ReservationId
+from .events import log_event
 from .storage import JsonFile
 
 
@@ -26,8 +27,14 @@ class Inboxes(BaseModel):
     def accept(self, guest: str, message: Confirmation) -> bool:
         inbox = self.messages.setdefault(guest, {})
         # The inbox entry itself is the durable deduplication marker.
-        stored = inbox.setdefault(message.reservation_id, message)
-        return stored == message
+        stored = inbox.get(message.reservation_id)
+        if stored is not None:
+            if stored != message:
+                return False
+            log_event("duplicate_suppressed", message.reservation_id)
+            return True
+        inbox[message.reservation_id] = message
+        return True
 
 
 class DeviceSettings(BaseModel):

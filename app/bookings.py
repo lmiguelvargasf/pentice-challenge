@@ -1,8 +1,15 @@
 import secrets
 import string
-from typing import Annotated
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]{5}$")]
 Guest = Annotated[
@@ -23,12 +30,27 @@ class Booking(BaseModel):
 class DeliveryStatus(BaseModel):
     attempts: int = 0
     acknowledged: bool = False
+    last_attempt_at: AwareDatetime | None = Field(default=None, alias="lastAttemptAt")
+    next_attempt_at: AwareDatetime | None = Field(default=None, alias="nextAttemptAt")
+    acknowledged_at: AwareDatetime | None = Field(default=None, alias="acknowledgedAt")
 
 
 class Record(BaseModel):
     booking: Booking
     delivery: DeliveryStatus = Field(default_factory=DeliveryStatus)
-    next_attempt_at: float = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_legacy_deadline(cls, data: Any) -> Any:
+        # Older files kept a Unix deadline outside delivery, even after an ACK.
+        if isinstance(data, dict) and data.get("next_attempt_at"):
+            delivery = data.get("delivery", {})
+            if isinstance(delivery, dict) and not delivery.get("acknowledged"):
+                return {
+                    **data,
+                    "delivery": {"nextAttemptAt": data["next_attempt_at"], **delivery},
+                }
+        return data
 
 
 class ReservationConflict(Exception):
