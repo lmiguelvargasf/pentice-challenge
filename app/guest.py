@@ -1,0 +1,58 @@
+from dataclasses import dataclass
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .bookings import Code, Guest, ReservationId
+from .storage import JsonFile
+
+
+class Confirmation(BaseModel):
+    reservation_id: ReservationId = Field(alias="reservationId")
+    confirmation_code: Code = Field(alias="confirmationCode")
+
+
+@dataclass(frozen=True)
+class Ack:
+    reservation_id: str
+
+
+class Inboxes(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    messages: dict[Guest, dict[ReservationId, Confirmation]] = Field(
+        default_factory=dict
+    )
+
+    def accept(self, guest: str, message: Confirmation) -> bool:
+        inbox = self.messages.setdefault(guest, {})
+        # The inbox entry itself is the durable deduplication marker.
+        stored = inbox.setdefault(message.reservation_id, message)
+        return stored == message
+
+
+class DeviceSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    guest: Guest
+    online: bool = True
+    drop_acks: int = Field(default=0, alias="dropAcks", ge=0)
+
+
+class SimulatedGuests:
+    def __init__(self, inboxes: JsonFile[Inboxes]):
+        self.inboxes = inboxes
+        self.settings: dict[str, DeviceSettings] = {}
+
+    async def receive(self, guest: str, message: Confirmation) -> Ack | None:
+        device = self.settings.get(guest)
+        if device and not device.online:
+            return None
+
+        accepted = await self.inboxes.update(lambda data: data.accept(guest, message))
+        if not accepted:
+            return None
+        if device and device.drop_acks:
+            device.drop_acks -= 1
+            return None
+        # A retry after a lost ACK must return another ACK, even for a duplicate.
+        return Ack(message.reservation_id)

@@ -1,0 +1,24 @@
+[project]
+name = "pentice-challenge"
+version = "0.1.0"
+description = "Booking confirmations with a simulated guest inbox"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.128,<1",
+    "pydantic>=2.11,<3",
+    "uvicorn>=0.38,<1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28,<1",
+    "pytest>=8,<10",
+    "ruff>=0.14,<1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B", "ASYNC"]

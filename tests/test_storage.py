@@ -1,0 +1,52 @@
+import os
+
+import pytest
+from pydantic import ValidationError
+
+from app.bookings import Booking, Bookings
+from app.storage import JsonFile
+
+pytestmark = pytest.mark.anyio
+
+
+async def test_failed_replace_preserves_last_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "bookings.json"
+    store = JsonFile(path, Bookings)
+    await store.update(lambda data: data.add(Booking(reservationId="first", guest="a")))
+    original = path.read_bytes()
+
+    def fail_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk full"):
+        await store.update(
+            lambda data: data.add(Booking(reservationId="second", guest="b"))
+        )
+    assert path.read_bytes() == original
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+async def test_no_delivery_when_booking_cannot_be_saved(client, monkeypatch):
+    def fail_write(self, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(JsonFile, "_replace", fail_write)
+    response = await client.post(
+        "/bookings", json={"reservationId": "R1", "guest": "a"}
+    )
+    assert response.status_code == 503
+    assert (await client.get("/bookings/R1/delivery")).status_code == 404
+    assert (await client.get("/simulation/inbox", params={"guest": "a"})).json() == []
+
+
+@pytest.mark.parametrize("name", ["bookings.json", "inboxes.json"])
+async def test_corruption_blocks_startup_instead_of_erasing_data(
+    tmp_path, running_app, name
+):
+    path = tmp_path / name
+    path.write_bytes(b'{"truncated":')
+    with pytest.raises(ValidationError):
+        async with running_app():
+            pytest.fail("Corrupt state must not be served")
+    assert path.read_bytes() == b'{"truncated":'

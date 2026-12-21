@@ -1,0 +1,71 @@
+import secrets
+import string
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+Code = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]{5}$")]
+Guest = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=254)
+]
+ReservationId = Annotated[
+    str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+]
+
+
+class Booking(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reservation_id: ReservationId = Field(alias="reservationId")
+    guest: Guest
+
+
+class DeliveryStatus(BaseModel):
+    attempts: int = 0
+    acknowledged: bool = False
+
+
+class Record(BaseModel):
+    booking: Booking
+    delivery: DeliveryStatus = Field(default_factory=DeliveryStatus)
+    next_attempt_at: float = 0
+
+
+class ReservationConflict(Exception):
+    pass
+
+
+class CodeUnavailable(Exception):
+    pass
+
+
+def generate_code() -> str:
+    alphabet = string.ascii_lowercase + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(5))
+
+
+class Bookings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    by_code: dict[Code, Record] = Field(default_factory=dict)
+
+    def find(self, reservation_id: str) -> Record | None:
+        for record in self.by_code.values():
+            if record.booking.reservation_id == reservation_id:
+                return record
+        return None
+
+    def add(self, booking: Booking) -> bool:
+        existing = self.find(booking.reservation_id)
+        if existing:
+            if existing.booking != booking:
+                raise ReservationConflict
+            return False
+
+        # Allocation and insertion happen in the same file transaction.
+        for _ in range(100):
+            code = generate_code()
+            if code not in self.by_code:
+                self.by_code[code] = Record(booking=booking)
+                return True
+        raise CodeUnavailable
