@@ -1,7 +1,9 @@
+import re
 import secrets
 import string
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     AwareDatetime,
@@ -21,13 +23,52 @@ Guest = Annotated[
 ReservationId = Annotated[
     str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 ]
+Channel = Literal["email", "sms"]
+PHONE = re.compile(r"\+[1-9][0-9]{1,14}")
+EMAIL = re.compile(r"[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+")
 
 
-class Booking(BaseModel):
+class Contact(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reservation_id: ReservationId = Field(alias="reservationId")
     guest: Guest
+    channel: Channel | None = None
+
+    @model_validator(mode="after")
+    def validate_address(self) -> Self:
+        if self.channel == "sms" and not PHONE.fullmatch(self.guest):
+            raise ValueError(
+                "SMS requires an international number such as +14155550123"
+            )
+        if self.channel == "email" and not EMAIL.fullmatch(self.guest):
+            raise ValueError("Email requires an email address")
+        return self
+
+    @property
+    def delivery_channel(self) -> Channel:
+        # Original bookings also accept opaque simulator aliases such as "sam".
+        return self.channel or ("sms" if PHONE.fullmatch(self.guest) else "email")
+
+    def same_destination(self, other: "Contact") -> bool:
+        return (
+            self.guest == other.guest
+            and self.delivery_channel == other.delivery_channel
+        )
+
+
+class ContactUpdate(Contact):
+    channel: Channel
+
+
+@dataclass(frozen=True)
+class Recipient:
+    guest: Guest
+    channel: Channel
+    version: int = 0
+
+
+class Booking(Contact):
+    reservation_id: ReservationId = Field(alias="reservationId")
     pre_arrival: PreArrival | None = Field(default=None, alias="preArrival")
 
 
@@ -41,8 +82,26 @@ class DeliveryStatus(BaseModel):
 
 class Record(BaseModel):
     booking: Booking
+    contact_version: int = 0
     delivery: DeliveryStatus = Field(default_factory=DeliveryStatus)
     reported: set[Item] = Field(default_factory=set)
+
+    @property
+    def recipient(self) -> Recipient:
+        return Recipient(
+            self.booking.guest, self.booking.delivery_channel, self.contact_version
+        )
+
+    def change_contact(self, contact: ContactUpdate) -> bool:
+        if self.booking.same_destination(contact):
+            return False
+        if self.delivery.acknowledged:
+            raise ReservationConflict("Delivery already acknowledged")
+
+        self.booking = self.booking.model_copy(update=contact.model_dump())
+        self.contact_version += 1
+        self.delivery.next_attempt_at = None
+        return True
 
     def progress(self, now: datetime) -> Progress | None:
         details = self.booking.pre_arrival
@@ -99,8 +158,8 @@ class Bookings(BaseModel):
     def add(self, booking: Booking) -> bool:
         existing = self.find(booking.reservation_id)
         if existing:
-            if existing.booking.guest != booking.guest:
-                raise ReservationConflict("Reservation belongs to another guest")
+            if not existing.booking.same_destination(booking):
+                raise ReservationConflict("Reservation has a different contact")
             if existing.booking.pre_arrival != booking.pre_arrival:
                 raise ReservationConflict(
                     "Reservation has different pre-arrival details"

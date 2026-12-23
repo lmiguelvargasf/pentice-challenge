@@ -4,10 +4,10 @@ from datetime import UTC, datetime, timedelta
 
 from pydantic import ValidationError
 
-from .bookings import Booking, Bookings
+from .bookings import Bookings, Record
 from .checklist import Checklist
 from .events import log_event
-from .guest import Ack, Confirmation, SimulatedGuests
+from .guest import Ack, Confirmation, ContactChanged, SimulatedGuests
 from .storage import JsonFile
 
 MAX_DELAY = 30.0
@@ -51,7 +51,7 @@ class DeliveryWorker:
 
     async def _dispatch(self) -> float:
         # Periodically rescan even if a request ended after saving but before
-        # signalling the worker. Never hold the file lock during delivery.
+        # signalling the worker.
         next_check = utc_now() + timedelta(seconds=MAX_DELAY)
         snapshot = await self.bookings.read()
         for code, record in snapshot.by_code.items():
@@ -61,28 +61,35 @@ class DeliveryWorker:
                 continue
             due = record.delivery.next_attempt_at
             if due is None or due <= utc_now():
-                due = await self._attempt(code, record.booking)
+                due = await self._attempt(code)
                 if due is None:
                     continue
             next_check = min(next_check, due)
         return max(0.0, (next_check - utc_now()).total_seconds())
 
-    async def _attempt(self, code: str, booking: Booking) -> datetime | None:
+    async def _attempt(self, code: str) -> datetime | None:
         # Save a fallback deadline before sending. A crash or failed ACK write
         # leaves a counted attempt and an actionable retry on disk.
-        def start_attempt(bookings: Bookings) -> tuple[int, datetime]:
-            status = bookings.by_code[code].delivery
+        def start_attempt(bookings: Bookings) -> tuple[Record, datetime]:
+            # A contact may have changed since the worker scanned the queue.
+            record = bookings.by_code[code]
+            status = record.delivery
             exponent = min(status.attempts, 30)
             delay = min(self.retry_seconds * 2**exponent, MAX_DELAY)
             status.attempts += 1
             status.last_attempt_at = utc_now()
             status.next_attempt_at = status.last_attempt_at + timedelta(seconds=delay)
-            return status.attempts, status.next_attempt_at
+            return record, status.next_attempt_at
 
-        number, deadline = await self.bookings.update(start_attempt)
-        reservation_id = booking.reservation_id
+        record, deadline = await self.bookings.update(start_attempt)
+        number = record.delivery.attempts
+        reservation_id = record.booking.reservation_id
         log_event("delivery_attempt", reservation_id, attempt=number)
-        reason = await self._send_and_acknowledge(code, booking)
+        try:
+            reason = await self._send_and_acknowledge(code, record)
+        except ContactChanged:
+            log_event("delivery_superseded", reservation_id, attempt=number)
+            return None
         if reason is None:
             log_event("delivery_acknowledged", reservation_id, attempt=number)
             return None
@@ -97,8 +104,9 @@ class DeliveryWorker:
         )
         return deadline
 
-    async def _send_and_acknowledge(self, code: str, booking: Booking) -> str | None:
+    async def _send_and_acknowledge(self, code: str, record: Record) -> str | None:
         """Return a retry reason unless the matching ACK is durable."""
+        booking = record.booking
         message = Confirmation(
             reservationId=booking.reservation_id,
             confirmationCode=code,
@@ -108,16 +116,19 @@ class DeliveryWorker:
         )
         try:
             async with asyncio.timeout(5):
-                ack = await self.guests.receive(booking.guest, message)
+                ack = await self.guests.receive(record.recipient, message)
         except (OSError, ValidationError):
             return "channel_unavailable"
         if ack is None:
             return "missing_ack"
-        if ack != Ack(booking.reservation_id):
+        if ack != Ack(booking.reservation_id, record.contact_version):
             return "invalid_ack"
 
         def acknowledge(bookings: Bookings) -> None:
-            status = bookings.by_code[code].delivery
+            current = bookings.by_code[code]
+            if current.contact_version != record.contact_version:
+                raise ContactChanged
+            status = current.delivery
             status.acknowledged = True
             status.acknowledged_at = utc_now()
             status.next_attempt_at = None

@@ -14,7 +14,7 @@ async def test_backoff_doubles_then_stays_capped_until_ack(tmp_path, monkeypatch
     now = datetime(2026, 1, 1, tzinfo=UTC)
     monkeypatch.setattr(delivery, "utc_now", lambda: now)
     store = JsonFile(tmp_path / "bookings.json", Bookings)
-    guests = SimulatedGuests(JsonFile(tmp_path / "inboxes.json", Inboxes))
+    guests = SimulatedGuests(JsonFile(tmp_path / "inboxes.json", Inboxes), store)
     guests.settings["sam"] = DeviceSettings(guest="sam", online=False)
     worker = DeliveryWorker(store, guests)
     await store.update(lambda data: data.add(Booking(reservationId="R1", guest="sam")))

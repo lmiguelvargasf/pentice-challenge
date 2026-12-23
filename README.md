@@ -1,7 +1,7 @@
 # Booking confirmation delivery
 
 FastAPI accepts a booking, saves a five-character code, and delivers it to a
-simulated guest inbox. The POST response contains only the booking details.
+simulated SMS or email inbox. The POST response contains only the booking details.
 The guest acknowledges receipt after saving the message. Everything runs locally.
 
 Bookings can opt into a **simulated pre-arrival checklist**. The same inbox
@@ -21,7 +21,7 @@ uv run --locked python -u demo.py
 ```
 
 The demo runs FastAPI in-process with temporary files. It creates a synthetic
-stay while the guest is offline, reconnects the device and drops the first ACK.
+stay with an offline email inbox, switches to SMS and drops the first SMS ACK.
 The guest marks the ID reminder reviewed before the app restarts. The retry
 gets an ACK, the inbox still has one message, the code resolves and replaying
 the booking preserves progress. The demo sets the deadline one minute in the
@@ -60,6 +60,33 @@ Delivery happens in the background. If the inbox is still empty, read it again.
 For an inbox entry like `{"reservationId":"R123","confirmationCode":"a2b34"}`,
 use the actual code in `curl "$base/a2b34"` to retrieve the booking.
 An unknown code returns 404. Malformed codes and invalid request bodies return 422.
+
+### Switch from email to SMS
+
+Use `guest` for the destination and `channel` for the delivery method.
+Keep the original address offline so you have time to change it before the ACK.
+
+```sh
+curl -i -X PUT "$base/simulation/device" -H 'Content-Type: application/json' \
+  -d '{"guest":"jo@example.com","online":false}'
+curl -i -X POST "$base/bookings" -H 'Content-Type: application/json' \
+  -d '{"reservationId":"R234","channel":"email","guest":"jo@example.com"}'
+curl -i -X PUT "$base/bookings/R234/contact" -H 'Content-Type: application/json' \
+  -d '{"channel":"sms","guest":"+14155550123"}'
+curl -s "$base/simulation/inbox?channel=email&guest=jo%40example.com"
+curl -s "$base/simulation/inbox?channel=sms&guest=%2B14155550123"
+```
+
+Only the SMS inbox should show the confirmation once the worker runs.
+The `channel` filter is optional. Encode the leading `+` as `%2B` in URLs.
+To try a lost ACK, set `dropAcks` on the original device instead of taking
+it offline. Changing contacts immediately hides the existing entry from
+the old inbox. The worker moves that same entry when the new device is online.
+
+`PUT /bookings/{reservationId}/contact` requires both fields. It returns the
+updated booking without the code. Repeating the current contact is safe,
+even after acknowledgement. A different contact after acknowledgement returns
+409. An unknown reservation returns 404. An invalid contact returns 422.
 
 ### Try the optional pre-arrival checklist
 
@@ -124,7 +151,8 @@ Historical timestamps that were never recorded stay `null`.
 
 The `bookings.delivery` logger emits one JSON object per event. Follow a
 `reservationId` through `delivery_attempt`, `retry_scheduled`,
-`duplicate_suppressed` and `delivery_acknowledged`. Retries include a reason
+`duplicate_suppressed` and `delivery_acknowledged`. A stale send or ACK logs
+`delivery_superseded` when the contact changed in flight. Retries include a reason
 and deadline. An ACK write failure logs `ack_persistence_failed` as the reason.
 Delivery events omit guest contacts, confirmation codes and raw exception text.
 
@@ -160,7 +188,8 @@ uv run --locked ruff check .
 uv run --locked ruff format --check .
 ```
 
-The tests use temporary files. They cover concurrent requests, code collisions,
+The tests use temporary files. They cover contact changes during a send or ACK,
+switching back to an earlier address, concurrent requests, code collisions,
 offline guests, missing or incorrect ACKs, restarts, failed writes, corrupt files
 and log contents. One test fails the server's ACK write after the guest has saved
 its message, then restarts the app and checks for duplicates. A controlled clock
@@ -180,20 +209,24 @@ sequenceDiagram
     C->>A: POST /bookings
     A->>B: Save booking, code and pending status
     A-->>C: 201 with booking details only
-    W->>B: Record attempt and retry deadline
-    W->>G: Send reservation ID, code and optional checklist
-    G->>G: Save one inbox entry for the reservation
+    opt Contact changes before acknowledgement
+        C->>A: PUT updated contact
+        A->>B: Bump contact version and make delivery due now
+    end
+    W->>B: Read current contact and record attempt and deadline
+    W->>G: Send code and optional checklist to current contact
+    G->>G: Check contact version and save one entry per reservation
     alt ACK arrives
-        G-->>W: ACK with reservation ID
+        G-->>W: ACK with reservation ID and contact version
     else ACK lost
         G--xW: ACK lost in transit
         Note over W: Wait until the saved deadline
         W->>B: Record another attempt and deadline
-        W->>G: Resend the same confirmation
+        W->>G: Retry the same confirmation at the current contact
         G->>G: Keep existing entry and suppress duplicate
-        G-->>W: ACK with reservation ID
+        G-->>W: ACK with reservation ID and contact version
     end
-    W->>B: Persist ACK and clear retry deadline
+    W->>B: Persist ACK and clear deadline only if version still matches
     opt Guest self-report
         Note over A,G: Available after inbox receipt, even if the ACK is lost
         G->>A: Mark a reminder reviewed or reopen it
@@ -203,13 +236,20 @@ sequenceDiagram
 
 ## ASSUMPTIONS
 
-- `reservationId` uniquely identifies one immutable booking. It starts with a
+- `reservationId` uniquely identifies one booking. It starts with a
   letter or digit and allows up to 128 ASCII letters, digits, dots, underscores
   and hyphens. `guest` is a case-sensitive contact identifier of 1–254 characters
-  after trimming. Multiple bookings can go to one guest.
+  after trimming. Multiple bookings can go to one guest. Explicit `sms` requires
+  an international number with a leading `+` and `email` requires a basic email
+  address. Older requests without a channel still work. International numbers
+  use SMS and other identifiers, including simulator aliases, use email.
 - The first POST returns 201. A replay with the same details returns 200 and
-  preserves delivery and checklist state. Changing the guest or pre-arrival
-  details for the same reservation returns 409.
+  preserves delivery and checklist state. A conflicting POST returns 409, so
+  replaying an old booking cannot undo a contact change.
+- A contact change preserves the code, attempt history and checklist progress.
+  It increments a version and clears the retry deadline in one booking write.
+  The worker wakes immediately. Both receipt and ACK must match the current
+  version, even if the guest switches away from an address and back again.
 - Each opted-in stay supplies timezone-aware timestamps with
   `dueAt <= checkInAt < checkOutAt`. Past deadlines allow overdue simulations.
   The host alias starts with a letter and allows up to 64 ASCII letters, digits,
@@ -227,16 +267,17 @@ sequenceDiagram
   `bookings.json` snapshot. A FastAPI lifespan worker scans pending records at
   startup, on new bookings and on retry deadlines. A periodic scan also covers
   a missed wake-up. The worker waits up to five seconds for an ACK matching the
-  reservation ID. Retry deadlines are 1, 2, 4, 8, 16 and then 30 seconds from
-  the start of each attempt. The worker finishes the current attempt before
-  retrying. Retries continue indefinitely. Eventual delivery requires a running
-  server, working storage and a guest that eventually responds.
-- **Delivery attempts can repeat. Each guest sees one inbox entry per booking.**
+  reservation ID and contact version. Retry deadlines are 1, 2, 4, 8, 16 and
+  then 30 seconds from the start of each attempt. The worker finishes the
+  current attempt before retrying. Retries continue indefinitely. Delivery
+  requires a running server, working storage and a guest that eventually responds.
+- **Delivery attempts can repeat. Each booking has at most one inbox entry.**
   The in-process guest saves the message in a separate `inboxes.json` snapshot
-  keyed by guest and reservation ID before returning an ACK. If an ACK is lost
-  or the server stops before recording it, the guest recognizes the repeated
-  message and acknowledges it again. The duplicate check and inbox insertion
-  are a single operation.
+  keyed by reservation ID across both channels. A retry after a lost ACK or
+  restart acknowledges the existing entry. The simulator holds the booking
+  lock while checking the contact version and committing the inbox write.
+  Inbox and checklist reads also check that version. Older inbox files load
+  as version zero.
 - File I/O runs off the event loop via `asyncio.to_thread`. Each file has a
   process-local writer lock. Updates flush and sync a temporary file before
   atomic replacement. Readers see a complete snapshot. Invalid JSON stops
@@ -245,6 +286,8 @@ sequenceDiagram
 ## NOT BUILT
 
 - No database, external messaging service, separate guest process or UI.
+  The single-entry guarantee applies to the simulated inboxes. Changing the
+  contact cannot undo a previous read or recall a real SMS or email.
 - No identity documents, ID verification, deposit processing, payment collection
   or proof of completion. The simulation accepts a reviewed flag for each item.
   The host alias and follow-up list are informational. No chat thread, automatic
@@ -279,6 +322,10 @@ The project owner requested a synthetic pre-arrival checklist inspired by
 guest booking workflows. Codex added optional stay details, shared confirmation
 delivery, independent self-reports and the host follow-up view. Codex also
 extended the tests, demo and documentation and ran the local checks.
+
+For `change-1`, Codex added simulated SMS and email delivery, contact updates
+and one inbox entry per reservation. It tested delayed sends and ACKs,
+restarts and contact changes, and updated the demo and documentation.
 
 ## TIME SPENT
 

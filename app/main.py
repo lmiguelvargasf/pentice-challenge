@@ -10,8 +10,10 @@ from fastapi.responses import JSONResponse
 from .bookings import (
     Booking,
     Bookings,
+    Channel,
     Code,
     CodeUnavailable,
+    ContactUpdate,
     DeliveryStatus,
     Guest,
     ReservationConflict,
@@ -32,7 +34,7 @@ def create_app(data_dir: Path, *, retry_seconds: float = 1.0) -> FastAPI:
         # Fail startup on corrupt snapshots instead of resetting user data.
         await bookings.read()
         await inboxes.read()
-        guests = SimulatedGuests(inboxes)
+        guests = SimulatedGuests(inboxes, bookings)
         worker = DeliveryWorker(bookings, guests, retry_seconds)
         app.state.guests = guests
         app.state.worker = worker
@@ -71,6 +73,27 @@ def create_app(data_dir: Path, *, retry_seconds: float = 1.0) -> FastAPI:
             response.status_code = status.HTTP_200_OK
         return booking
 
+    @app.put("/bookings/{reservation_id}/contact", response_model_exclude_none=True)
+    async def change_contact(
+        reservation_id: ReservationId, contact: ContactUpdate
+    ) -> Booking:
+        """Redirect the pending confirmation without issuing a new code."""
+
+        def update(data: Bookings) -> tuple[Booking, bool]:
+            record = data.find(reservation_id)
+            if record is None:
+                raise HTTPException(404, "Booking not found")
+            changed = record.change_contact(contact)
+            return record.booking, changed
+
+        try:
+            booking, changed = await bookings.update(update)
+        except ReservationConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if changed:
+            app.state.worker.wake.set()
+        return booking
+
     @app.get("/bookings/{reservation_id}/delivery")
     async def delivery_status(reservation_id: ReservationId) -> DeliveryStatus:
         record = (await bookings.read()).find(reservation_id)
@@ -84,25 +107,28 @@ def create_app(data_dir: Path, *, retry_seconds: float = 1.0) -> FastAPI:
         app.state.guests.settings[settings.guest] = settings
 
     @app.get("/simulation/inbox", tags=["simulation"], response_model_exclude_none=True)
-    async def guest_inbox(guest: Guest) -> list[Confirmation]:
-        return list((await inboxes.read()).messages.get(guest, {}).values())
+    async def guest_inbox(
+        guest: Guest, channel: Channel | None = None
+    ) -> list[Confirmation]:
+        inbox = await inboxes.read()
+        current = await bookings.read()
+        return [
+            receipt.message
+            for receipt in inbox.by_reservation.values()
+            if receipt.visible_to(current, guest, channel)
+        ]
 
     async def guest_progress(
         reservation_id: str, guest: str, change: tuple[Item, bool] | None = None
     ) -> Progress:
         # Actual receipt is sufficient even when the return ACK was lost.
-        message = (await inboxes.read()).messages.get(guest, {}).get(reservation_id)
-        if message is None or message.checklist is None:
+        receipt = (await inboxes.read()).by_reservation.get(reservation_id)
+        if receipt is None or receipt.message.checklist is None:
             raise HTTPException(404, "Checklist not found")
 
         def access(data: Bookings) -> Progress | None:
-            record = data.by_code.get(message.confirmation_code)
-            if (
-                record is None
-                or record.booking.reservation_id != reservation_id
-                or record.booking.guest != guest
-                or record.booking.pre_arrival is None
-            ):
+            record = receipt.visible_to(data, guest)
+            if record is None or record.booking.pre_arrival is None:
                 return None
             if change is not None:
                 item, reviewed = change

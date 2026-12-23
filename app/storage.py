@@ -27,17 +27,29 @@ class JsonFile[T: BaseModel]:
         snapshot, _ = await asyncio.to_thread(self._load)
         return snapshot
 
-    async def update[R](self, change: Callable[[T], R]) -> R:
+    def _update_sync[R](self, change: Callable[[T], R]) -> R:
         # Keep the lock in the thread doing the I/O. Cancelling the awaiting
         # coroutine cannot release it midway through a read-modify-write.
+        with self._writer:
+            snapshot, original = self._load()
+            result = change(snapshot)
+            updated = snapshot.model_dump_json(by_alias=True)
+            if updated != original:
+                self._replace(updated)
+            return result
+
+    async def update[R](self, change: Callable[[T], R]) -> R:
+        return await asyncio.to_thread(self._update_sync, change)
+
+    async def update_with[U: BaseModel, R](
+        self, source: "JsonFile[U]", change: Callable[[T, U], R]
+    ) -> R:
+        """Keep a second file stable while updating this one. Lock bookings first."""
+
         def transaction() -> R:
-            with self._writer:
-                snapshot, original = self._load()
-                result = change(snapshot)
-                updated = snapshot.model_dump_json(by_alias=True)
-                if updated != original:
-                    self._replace(updated)
-                return result
+            with source._writer:
+                context, _ = source._load()
+                return self._update_sync(lambda snapshot: change(snapshot, context))
 
         return await asyncio.to_thread(transaction)
 

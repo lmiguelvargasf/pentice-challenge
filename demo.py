@@ -11,7 +11,8 @@ from httpx import ASGITransport, AsyncClient
 
 from app.main import create_app
 
-GUEST = "demo@example.com"
+EMAIL = {"channel": "email", "guest": "demo@example.com"}
+SMS = {"channel": "sms", "guest": "+14155550123"}
 
 
 def demo_booking() -> dict:
@@ -22,7 +23,7 @@ def demo_booking() -> dict:
 
     return {
         "reservationId": "DEMO-1",
-        "guest": GUEST,
+        **EMAIL,
         "preArrival": {
             "checkInAt": timestamp(timedelta(days=1)),
             "checkOutAt": timestamp(timedelta(days=3)),
@@ -35,7 +36,7 @@ def demo_booking() -> dict:
 async def review(client: AsyncClient, item: str) -> dict:
     response = await client.put(
         f"/simulation/checklists/DEMO-1/items/{item}",
-        params={"guest": GUEST},
+        params={"guest": SMS["guest"]},
         json={"reviewed": True},
     )
     return response.raise_for_status().json()
@@ -51,22 +52,28 @@ async def server(directory: Path) -> AsyncIterator[AsyncClient]:
         yield client
 
 
-async def observe(client: AsyncClient, *, attempts: int, messages: int, ack: bool):
+async def inbox(client: AsyncClient, contact: dict) -> list:
+    response = await client.get("/simulation/inbox", params=contact)
+    return response.raise_for_status().json()
+
+
+async def observe(
+    client: AsyncClient, contact: dict, *, attempts: int, messages: int, ack: bool
+):
     """Poll for the visible result of a delivery instead of sleeping through a retry."""
     async with asyncio.timeout(12):
         while True:
             status = await client.get("/bookings/DEMO-1/delivery")
             state = status.raise_for_status().json()
-            response = await client.get("/simulation/inbox", params={"guest": GUEST})
-            inbox = response.raise_for_status().json()
-            if len(inbox) > 1:
+            entries = await inbox(client, contact)
+            if len(entries) > 1:
                 raise AssertionError("Duplicate confirmation in the guest inbox")
             if (
                 state["attempts"] >= attempts
                 and state["acknowledged"] is ack
-                and len(inbox) == messages
+                and len(entries) == messages
             ):
-                return state, inbox
+                return state, entries
             await asyncio.sleep(0.025)
 
 
@@ -74,38 +81,42 @@ async def run(directory: Path) -> None:
     booking = demo_booking()
     async with server(directory) as client:
         offline = await client.put(
-            "/simulation/device", json={"guest": GUEST, "online": False}
+            "/simulation/device", json={**EMAIL, "online": False}
         )
         offline.raise_for_status()
         created = await client.post("/bookings", json=booking)
         assert created.status_code == 201 and created.json() == booking
         print("1. Booking created. The POST response contains no confirmation code.")
 
-        pending, _ = await observe(client, attempts=1, messages=0, ack=False)
+        pending, _ = await observe(client, EMAIL, attempts=1, messages=0, ack=False)
         assert pending["lastAttemptAt"] and pending["nextAttemptAt"]
         print(
-            f"2. Guest offline. Inbox empty. Retry scheduled for {pending['nextAttemptAt']}."
+            f"2. Email offline. Inbox empty. Retry scheduled for {pending['nextAttemptAt']}."
         )
 
-        online = await client.put(
-            "/simulation/device", json={"guest": GUEST, "dropAcks": 1}
-        )
-        online.raise_for_status()
+        device = await client.put("/simulation/device", json={**SMS, "dropAcks": 1})
+        device.raise_for_status()
+        changed = await client.put("/bookings/DEMO-1/contact", json=SMS)
+        booking.update(SMS)
+        assert changed.raise_for_status().json() == booking
         lost, received = await observe(
-            client, attempts=pending["attempts"] + 1, messages=1, ack=False
+            client, SMS, attempts=pending["attempts"] + 1, messages=1, ack=False
         )
+        assert await inbox(client, EMAIL) == []
         assert lost["acknowledgedAt"] is None
         assert received[0]["checklist"]["details"] == booking["preArrival"]
         progress = await review(client, "idReminder")
         assert progress["selfReported"] == ["idReminder"]
         assert not progress["deliveryAcknowledged"]
-        print("3. ACK lost. Guest marked the ID reminder reviewed. Restarting the app.")
+        print("3. Switched to SMS. Only the phone received the code. Its ACK was lost.")
+        print("   Guest marked the ID reminder reviewed. Restarting the app.")
 
     # A new app and worker share only the two saved snapshots with the first app.
     async with server(directory) as client:
         done, recovered = await observe(
-            client, attempts=lost["attempts"] + 1, messages=1, ack=True
+            client, SMS, attempts=lost["attempts"] + 1, messages=1, ack=True
         )
+        assert await inbox(client, EMAIL) == []
         assert done["acknowledgedAt"] and done["nextAttemptAt"] is None
         assert recovered == received
         print(
@@ -117,7 +128,7 @@ async def run(directory: Path) -> None:
         replay = await client.post("/bookings", json=booking)
         assert replay.status_code == 200 and replay.json() == booking
         assert await observe(
-            client, attempts=done["attempts"], messages=1, ack=True
+            client, SMS, attempts=done["attempts"], messages=1, ack=True
         ) == (done, received)
         print("5. Code lookup and booking replay passed. No extra delivery.")
 
