@@ -30,8 +30,8 @@ class Ack:
     contact_version: int = 0
 
 
-class ContactChanged(Exception):
-    """An in-flight delivery no longer targets the booking's current contact."""
+class DeliverySuperseded(Exception):
+    """The contact changed or another attempt already completed delivery."""
 
 
 class Receipt(BaseModel):
@@ -93,20 +93,16 @@ class Inboxes(BaseModel):
         return self
 
     def accept(self, receipt: Receipt, bookings: Bookings) -> bool:
-        if receipt.current_record(bookings) is None:
-            raise ContactChanged
+        record = receipt.current_record(bookings)
+        if record is None or record.delivery.acknowledged:
+            raise DeliverySuperseded
         reservation_id = receipt.message.reservation_id
         stored = self.by_reservation.get(reservation_id)
-        if stored is None:
+        if stored is None or stored.recipient.version < receipt.recipient.version:
+            # Only a newer, verified destination can replace an existing receipt.
             self.by_reservation[reservation_id] = receipt
         elif stored == receipt:
             log_event("duplicate_suppressed", reservation_id)
-        elif (
-            stored.message == receipt.message
-            and stored.recipient.version < receipt.recipient.version
-        ):
-            # Move the existing confirmation, including after a lost ACK.
-            stored.recipient = receipt.recipient
         else:
             return False
         return True

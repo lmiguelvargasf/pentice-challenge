@@ -67,3 +67,20 @@ async def test_same_receipt_under_two_reservation_keys_blocks_startup(
         async with running_app():
             pytest.fail("A mismatched key could expose a duplicate confirmation")
     assert path.read_text() == original
+
+
+@pytest.mark.parametrize("conflict", ["retired", "duplicate"])
+async def test_conflicting_booking_codes_block_startup(tmp_path, running_app, conflict):
+    record = {"booking": {"reservationId": "R1", "guest": "ana@example.com"}}
+    snapshot = {"by_code": {"abc12": record}}
+    if conflict == "retired":
+        snapshot["retired_codes"] = ["abc12"]
+    else:
+        snapshot["by_code"]["xyz34"] = record
+    path = tmp_path / "bookings.json"
+    original = json.dumps(snapshot)
+    path.write_text(original)
+    with pytest.raises(ValidationError, match="code"):
+        async with running_app():
+            pytest.fail("Conflicting codes must not be served")
+    assert path.read_text() == original

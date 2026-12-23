@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from app import bookings
 from app.guest import SimulatedGuests
 
 pytestmark = pytest.mark.anyio
@@ -42,6 +43,7 @@ async def wait_for_message(client, contact, *, acknowledged=True):
         (EMAIL, SMS),
         (SMS, EMAIL),
         (EMAIL, {**EMAIL, "guest": "new@example.com"}),
+        (SMS, {**SMS, "guest": "+14155550124"}),
     ],
 )
 async def test_change_offline_contact_then_retry_only_at_new_destination(
@@ -87,11 +89,15 @@ async def test_lost_ack_then_contact_change_preserves_one_receipt_on_restart(
         booking = {"reservationId": "R1", **EMAIL, "preArrival": stay}
         assert (await client.post("/bookings", json=booking)).status_code == 201
         message = await wait_for_message(client, EMAIL, acknowledged=False)
+        old_path = "/" + message["confirmationCode"]
+        assert (await client.get(old_path)).json() == booking
         item = f"{CHECKLIST}/items/idReminder"
         review = await client.put(item, params=EMAIL, json={"reviewed": True})
         assert review.status_code == 200
 
         assert (await client.put(CONTACT, json=SMS)).status_code == 200
+        # Revoke even a copied code as soon as the edit commits, while SMS is offline.
+        assert (await client.get(old_path)).status_code == 404
         assert await inbox(client, EMAIL) == []
         assert await inbox(client, SMS) == []
         assert (await client.get(CHECKLIST, params=EMAIL)).status_code == 404
@@ -99,7 +105,12 @@ async def test_lost_ack_then_contact_change_preserves_one_receipt_on_restart(
         assert not (await client.get(DELIVERY)).json()["acknowledged"]
 
     async with running_app() as restarted:
-        assert await wait_for_message(restarted, SMS) == message
+        replacement = await wait_for_message(restarted, SMS)
+        new_code = replacement["confirmationCode"]
+        assert new_code != message["confirmationCode"]
+        assert replacement == {**message, "confirmationCode": new_code}
+        assert (await restarted.get(old_path)).status_code == 404
+        assert (await restarted.get("/" + new_code)).json() == {**booking, **SMS}
         assert await inbox(restarted, EMAIL) == []
         progress = await restarted.get(CHECKLIST, params=SMS)
         assert progress.json() == {**review.json(), "deliveryAcknowledged": True}
@@ -155,8 +166,9 @@ async def test_timeout_after_sms_receipt_retries_the_same_confirmation(
     await client.post("/bookings", json={"reservationId": "R1", **EMAIL})
     original = await wait_for_message(client, EMAIL, acknowledged=False)
     assert (await client.put(CONTACT, json=SMS)).status_code == 200
-    assert await wait_for_message(client, SMS) == original
-    assert sms_attempts == [original["confirmationCode"]] * 2
+    replacement = await wait_for_message(client, SMS)
+    assert replacement["confirmationCode"] != original["confirmationCode"]
+    assert sms_attempts == [replacement["confirmationCode"]] * 2
     assert await inbox(client, EMAIL) == []
 
 
@@ -209,7 +221,8 @@ async def test_in_flight_attempt_cannot_deliver_or_ack_an_obsolete_contact(
         target = SMS
         if pause == "before_ack":
             # Same address again, but the old ACK still belongs to version zero.
-            assert (await client.put(CONTACT, json=EMAIL)).status_code == 200
+            back = await client.put(CONTACT, json={**EMAIL, "expectedVersion": 1})
+            assert back.status_code == 200
             target = EMAIL
         assert await inbox(client, EMAIL) == []
         assert await inbox(client, SMS) == []
@@ -224,3 +237,52 @@ async def test_in_flight_attempt_cannot_deliver_or_ack_an_obsolete_contact(
         [last.version] if pause == "before_receipt" else [first.version, last.version]
     )
     assert await inbox(client, EMAIL if target == SMS else SMS) == []
+
+
+async def test_duplicate_events_and_retired_code_collisions_across_restart(
+    running_app, monkeypatch
+):
+    third = {**EMAIL, "guest": "new@example.com"}
+    original = {"reservationId": "R1", **EMAIL}
+    async with running_app() as client:
+        for contact in (EMAIL, SMS, third):
+            await configure(client, contact, online=False)
+        monkeypatch.setattr(bookings, "generate_code", lambda: "code1")
+        created = await asyncio.gather(
+            *(client.post("/bookings", json=original) for _ in range(8))
+        )
+        assert sorted(r.status_code for r in created) == [200] * 7 + [201]
+
+        # Exhausting allocation must leave the old destination and version intact.
+        assert (await client.put(CONTACT, json=SMS)).status_code == 503
+        assert (await client.get("/code1")).json() == original
+        assert (await client.get(DELIVERY)).headers["Contact-Version"] == "0"
+
+        codes = iter(["code2", "code1", "code2", "code3"])
+        monkeypatch.setattr(bookings, "generate_code", lambda: next(codes))
+        edits = await asyncio.gather(*(client.put(CONTACT, json=SMS) for _ in range(8)))
+        assert all(
+            r.status_code == 200 and r.headers["Contact-Version"] == "1" for r in edits
+        )
+        assert (
+            await client.put(CONTACT, json={**third, "expectedVersion": 1})
+        ).status_code == 200
+        # A delayed copy of the first edit cannot redirect the pending message.
+        assert (await client.put(CONTACT, json=SMS)).status_code == 409
+        assert (await client.post("/bookings", json=original)).status_code == 409
+        assert (await client.get(DELIVERY)).headers["Contact-Version"] == "2"
+
+    async with running_app() as restarted:
+        assert await wait_for_message(restarted, third) == {
+            "reservationId": "R1",
+            "confirmationCode": "code3",
+        }
+        assert await inbox(restarted, EMAIL) == []
+        assert await inbox(restarted, SMS) == []
+        # Even an unrelated reservation cannot reissue either copied code.
+        codes = iter(["code1", "code2", "code4"])
+        other = {"reservationId": "R2", **EMAIL}
+        assert (await restarted.post("/bookings", json=other)).status_code == 201
+        assert (await restarted.get("/code4")).json() == other
+        for old_code in ("code1", "code2"):
+            assert (await restarted.get("/" + old_code)).status_code == 404

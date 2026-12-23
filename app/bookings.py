@@ -58,8 +58,12 @@ class Contact(BaseModel):
 
 class ContactUpdate(Contact):
     channel: Channel
-    expected_version: int | None = Field(
-        default=None, alias="expectedVersion", ge=0, strict=True
+    expected_version: int = Field(
+        default=0,
+        alias="expectedVersion",
+        ge=0,
+        strict=True,
+        description="Current Contact-Version. Defaults to zero for the first edit.",
     )
 
 
@@ -94,24 +98,6 @@ class Record(BaseModel):
         return Recipient(
             self.booking.guest, self.booking.delivery_channel, self.contact_version
         )
-
-    def change_contact(self, contact: ContactUpdate) -> bool:
-        if self.booking.same_destination(contact):
-            return False
-        if self.delivery.acknowledged:
-            raise ReservationConflict("Delivery already acknowledged")
-        if (
-            contact.expected_version is not None
-            and contact.expected_version != self.contact_version
-        ):
-            raise ReservationConflict("Contact version has changed")
-
-        self.booking = self.booking.model_copy(
-            update={"guest": contact.guest, "channel": contact.channel}
-        )
-        self.contact_version += 1
-        self.delivery.next_attempt_at = None
-        return True
 
     def progress(self, now: datetime) -> Progress | None:
         details = self.booking.pre_arrival
@@ -158,12 +144,59 @@ class Bookings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     by_code: dict[Code, Record] = Field(default_factory=dict)
+    retired_codes: set[Code] = Field(default_factory=set)
+
+    @model_validator(mode="after")
+    def validate_codes(self) -> Self:
+        if not self.retired_codes.isdisjoint(self.by_code):
+            raise ValueError("A retired code cannot be active")
+        ids = {record.booking.reservation_id for record in self.by_code.values()}
+        if len(ids) != len(self.by_code):
+            raise ValueError("Multiple active codes for the same reservation")
+        return self
+
+    def _allocate_code(self) -> str:
+        for _ in range(100):
+            code = generate_code()
+            if code not in self.by_code and code not in self.retired_codes:
+                return code
+        raise CodeUnavailable
+
+    def _code_for(self, reservation_id: str) -> str | None:
+        for code, record in self.by_code.items():
+            if record.booking.reservation_id == reservation_id:
+                return code
+        return None
 
     def find(self, reservation_id: str) -> Record | None:
-        for record in self.by_code.values():
-            if record.booking.reservation_id == reservation_id:
-                return record
-        return None
+        code = self._code_for(reservation_id)
+        return self.by_code[code] if code is not None else None
+
+    def change_contact(
+        self, reservation_id: str, contact: ContactUpdate
+    ) -> tuple[Record, bool] | None:
+        old_code = self._code_for(reservation_id)
+        if old_code is None:
+            return None
+        record = self.by_code[old_code]
+        if record.booking.same_destination(contact):
+            return record, False
+        if record.delivery.acknowledged:
+            raise ReservationConflict("Delivery already acknowledged")
+        if contact.expected_version != record.contact_version:
+            raise ReservationConflict("Contact version has changed")
+
+        # A lost ACK does not mean the old contact never saw the code.
+        # Retire it in the same booking snapshot as the new destination.
+        new_code = self._allocate_code()
+        record.booking = record.booking.model_copy(
+            update={"guest": contact.guest, "channel": contact.channel}
+        )
+        record.contact_version += 1
+        record.delivery.next_attempt_at = None
+        self.retired_codes.add(old_code)
+        self.by_code[new_code] = self.by_code.pop(old_code)
+        return record, True
 
     def add(self, booking: Booking) -> bool:
         existing = self.find(booking.reservation_id)
@@ -177,9 +210,5 @@ class Bookings(BaseModel):
             return False
 
         # Allocation and insertion happen in the same file transaction.
-        for _ in range(100):
-            code = generate_code()
-            if code not in self.by_code:
-                self.by_code[code] = Record(booking=booking)
-                return True
-        raise CodeUnavailable
+        self.by_code[self._allocate_code()] = Record(booking=booking)
+        return True

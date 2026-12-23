@@ -77,23 +77,22 @@ def create_app(data_dir: Path, *, retry_seconds: float = 1.0) -> FastAPI:
     async def change_contact(
         reservation_id: ReservationId, contact: ContactUpdate, response: Response
     ) -> Booking:
-        """Redirect the pending confirmation without issuing a new code."""
-
-        def update(data: Bookings) -> tuple[Booking, int, bool]:
-            record = data.find(reservation_id)
-            if record is None:
-                raise HTTPException(404, "Booking not found")
-            changed = record.change_contact(contact)
-            return record.booking, record.contact_version, changed
-
+        """Replace a pending contact and revoke the previous confirmation code."""
         try:
-            booking, version, changed = await bookings.update(update)
+            result = await bookings.update(
+                lambda data: data.change_contact(reservation_id, contact)
+            )
         except ReservationConflict as exc:
             raise HTTPException(409, str(exc)) from exc
+        except CodeUnavailable as exc:
+            raise HTTPException(503, "Could not allocate a unique code") from exc
+        if result is None:
+            raise HTTPException(404, "Booking not found")
+        record, changed = result
         if changed:
             app.state.worker.wake.set()
-        response.headers["Contact-Version"] = str(version)
-        return booking
+        response.headers["Contact-Version"] = str(record.contact_version)
+        return record.booking
 
     @app.get("/bookings/{reservation_id}/delivery")
     async def delivery_status(

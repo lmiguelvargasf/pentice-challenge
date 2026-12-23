@@ -4,8 +4,14 @@ from collections.abc import Callable
 from pathlib import Path
 from tempfile import mkstemp
 from threading import Lock
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel
+
+# A cancelled to_thread write can outlive its app. A new handle in the same
+# process must still serialize with that write, including after a restart.
+_writers = WeakValueDictionary()
+_writers_guard = Lock()
 
 
 class JsonFile[T: BaseModel]:
@@ -14,7 +20,9 @@ class JsonFile[T: BaseModel]:
     def __init__(self, path: Path, model: type[T]):
         self.path = path
         self.model = model
-        self._writer = Lock()
+        key = path.resolve()
+        with _writers_guard:
+            self._writer = _writers.setdefault(key, Lock())
 
     def _load(self) -> tuple[T, str | None]:
         try:
