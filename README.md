@@ -80,20 +80,22 @@ curl -s "$base/simulation/inbox?channel=sms&guest=%2B14155550123"
 Only the SMS inbox should show the confirmation once the worker runs.
 The `channel` filter is optional. Encode the leading `+` as `%2B` in URLs.
 To try a lost ACK, set `dropAcks` on the original device instead of taking
-it offline. Changing contacts immediately hides the existing entry from
-the old inbox. The worker moves that same entry when the new device is online.
+it offline. A successful change immediately hides the previous inbox entry
+and makes the old code return 404, even while the new device is offline.
+The worker replaces the reservation's single entry with the new code when
+the new device comes online. Retries to that contact reuse the new code.
 
-`PUT /bookings/{reservationId}/contact` requires both fields. It returns the
-updated booking without the code. Repeating the current contact is safe,
+`PUT /bookings/{reservationId}/contact` requires `guest` and `channel`. It returns
+the updated booking without the code. Repeating the current contact is safe,
 even after acknowledgement. A different contact after acknowledgement returns
 409. An unknown reservation returns 404. An invalid contact returns 422.
 
-To prevent a delayed retry from undoing a newer edit, send `expectedVersion`
-with the PUT. Use the `Contact-Version` response header from
-`GET /bookings/{reservationId}/delivery` or the last successful contact PUT.
-It starts at zero. A stale edit to a different destination returns 409.
-Repeating the current destination leaves the version unchanged. Older clients
-that omit `expectedVersion` keep last-write-wins behavior until acknowledgement.
+The first contact edit can omit `expectedVersion`, which defaults to zero.
+For subsequent changes, send the current version as a JSON integer. Read
+the `Contact-Version` header from `GET /bookings/{reservationId}/delivery` or
+the last successful contact PUT. Keep that version when retrying an edit.
+A stale edit to a different destination returns 409. Repeating the current
+destination leaves both the version and the code unchanged.
 
 ### Try the optional pre-arrival checklist
 
@@ -159,8 +161,9 @@ Historical timestamps that were never recorded stay `null`.
 The `bookings.delivery` logger emits one JSON object per event. Follow a
 `reservationId` through `delivery_attempt`, `retry_scheduled`,
 `duplicate_suppressed` and `delivery_acknowledged`. A stale send or ACK logs
-`delivery_superseded` when the contact changed in flight. Retries include a reason
-and deadline. An ACK write failure logs `ack_persistence_failed` as the reason.
+`delivery_superseded` if the contact changed or another attempt already
+recorded the ACK. Retries include a reason and deadline. An ACK write
+failure logs `ack_persistence_failed` as the reason.
 Delivery events omit guest contacts, confirmation codes and raw exception text.
 
 ### Reproduce an offline device and a lost acknowledgement
@@ -196,8 +199,9 @@ uv run --locked ruff format --check .
 ```
 
 The tests use temporary files. They cover competing edits, timeouts after
-inbox receipt, stale worker scans, contact changes during a send or ACK,
-switching back to an earlier address, concurrent requests, code collisions,
+inbox receipt, stale worker scans, duplicate ACKs, cancelled writes,
+contact changes during a send or ACK, switching back to an earlier address,
+concurrent requests, retired code collisions and lookup after restart,
 offline guests, missing or incorrect ACKs, restarts, failed writes, corrupt files
 and log contents. One test fails the server's ACK write after the guest has saved
 its message, then restarts the app and checks for duplicates. A controlled clock
@@ -219,7 +223,7 @@ sequenceDiagram
     A-->>C: 201 with booking details only
     opt Contact changes before acknowledgement
         C->>A: PUT updated contact
-        A->>B: Bump contact version and make delivery due now
+        A->>B: Retire old code, save replacement and increment contact version
     end
     W->>B: Read current contact and record attempt and deadline
     W->>G: Send code and optional checklist to current contact
@@ -228,13 +232,22 @@ sequenceDiagram
         G-->>W: ACK with reservation ID and contact version
     else ACK lost
         G--xW: ACK lost in transit
-        Note over W: Wait until the saved deadline
+        alt Contact version unchanged
+            Note over W: Wait until the saved deadline
+        else Contact changes before retry
+            C->>A: PUT updated contact
+            A->>B: Rotate code, increment version and clear retry deadline
+        end
         W->>B: Record another attempt and deadline
-        W->>G: Retry the same confirmation at the current contact
-        G->>G: Keep existing entry and suppress duplicate
+        W->>G: Retry the current code at the current contact
+        alt Stored entry matches the current version
+            G->>G: Keep existing entry and suppress duplicate
+        else Stored entry belongs to an older version
+            G->>G: Replace the entry with the new contact and code
+        end
         G-->>W: ACK with reservation ID and contact version
     end
-    W->>B: Persist ACK and clear deadline only if version still matches
+    W->>B: Save first matching ACK and clear deadline
     opt Guest self-report
         Note over A,G: Available after inbox receipt, even if the ACK is lost
         G->>A: Mark a reminder reviewed or reopen it
@@ -254,23 +267,26 @@ sequenceDiagram
 - The first POST returns 201. A replay with the same details returns 200 and
   preserves delivery and checklist state. A conflicting POST returns 409, so
   replaying an old booking cannot undo a contact change.
-- A contact change preserves the code, attempt history and checklist progress.
-  It increments a version and clears the retry deadline in one booking write.
-  The worker wakes immediately. Both receipt and ACK must match the current
-  version, even if the guest switches away from an address and back again.
+- A contact edit and an ACK compete for the same booking lock. If the edit
+  commits first, it retires the old code, allocates a new one, increments
+  the contact version and clears the retry deadline in one write. Attempts
+  and checklist progress survive. A late send or ACK for the old version
+  cannot complete the new delivery, even after switching back to the same
+  address. If the ACK commits first, a redirect returns 409.
 - Each opted-in stay supplies timezone-aware timestamps with
   `dueAt <= checkInAt < checkOutAt`. Past deadlines allow overdue simulations.
   The host alias starts with a letter and allows up to 64 ASCII letters, digits,
   underscores and hyphens. No listing's schedule or policy is assumed.
 - The optional checklist shares the confirmation's retry schedule, ACK and
-  duplicate protection. The inbox message stays fixed. Guest reports live in
+  duplicate protection. The reminders stay fixed. Guest reports live in
   the booking record so a retry cannot reset progress. An incomplete checklist
   never causes a resend. A completed checklist cannot stop an unacknowledged
   delivery from retrying.
 - Codes use five random characters from `a-z` and `0-9`. The allocation check
   and insert share one write lock. After 100 collisions the request fails with
-  503 and can be retried. Codes never expire. The `/redoc` route is disabled
-  because `redoc` is a valid code.
+  503 without changing the booking. Retired codes remain reserved across
+  restarts so another booking cannot reuse them. Active codes have no time
+  limit. The `/redoc` route is disabled because `redoc` is a valid code.
 - The server saves the booking, code and pending status in the same
   `bookings.json` snapshot. A FastAPI lifespan worker scans pending records at
   startup, on new bookings and on retry deadlines. A periodic scan also covers
@@ -281,23 +297,29 @@ sequenceDiagram
   requires a running server, working storage and a guest that eventually responds.
 - **Delivery attempts can repeat. Each booking has at most one inbox entry.**
   The in-process guest saves the message in a separate `inboxes.json` snapshot
-  keyed by reservation ID across both channels. A retry after a lost ACK or
-  restart acknowledges the existing entry. The simulator holds the booking
-  lock while checking the contact version and committing the inbox write.
+  keyed by reservation ID across both channels. After a lost ACK or restart,
+  the worker reads the current contact and code. On delivery, the simulator
+  creates an entry if none exists. If the entry matches the current contact
+  version, the simulator acknowledges it without adding a copy. If the entry
+  has an older version, the simulator replaces it with the new contact and code.
+  The simulator holds the booking lock while checking the version and
+  committing the inbox write.
   Inbox and checklist reads also check that version. Older inbox files load
   as version zero. Startup rejects an inbox entry whose key differs from
   its reservation ID, since it could otherwise appear twice.
-- File I/O runs off the event loop via `asyncio.to_thread`. Each file has a
-  process-local writer lock. Updates flush and sync a temporary file before
+- File I/O runs off the event loop via `asyncio.to_thread`. Handles for the
+  same path share a process-local writer lock, including when a cancelled
+  task's thread is still writing. Updates flush and sync a temporary file before
   atomic replacement. Readers see a complete snapshot. Invalid JSON stops
   startup so existing files can be inspected.
 
 ## NOT BUILT
 
-- **One visible entry in the simulator is the limit of this guarantee.**
-  The simulator can move an entry between inboxes. A guest who saw the
-  original code can still use it after a contact change. Real SMS and email
-  already delivered cannot be recalled.
+- **The simulator guarantees at most one visible entry and one active code
+  per reservation.** A lost ACK can follow a successful read. Revoking the code
+  blocks future lookups but cannot undo that read or recall a delivered SMS
+  or email. Code rotation applies to new edits. Existing snapshots keep
+  their saved codes until a successful redirect.
 - No provider is connected or tested. A timeout can mean a provider accepted
   the send but the response was lost. Retrying can duplicate a message and
   skipping the retry can lose it. Real delivery needs a provider integration,
