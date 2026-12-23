@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -80,13 +80,17 @@ class Inboxes(BaseModel):
         for guest, messages in LegacyInboxes.model_validate(data).messages.items():
             recipient = Recipient(guest, Contact(guest=guest).delivery_channel)
             for reservation_id, message in messages.items():
-                if (
-                    reservation_id in receipts
-                    or reservation_id != message.reservation_id
-                ):
+                if reservation_id in receipts:
                     raise ValueError("Conflicting inbox entries")
                 receipts[reservation_id] = Receipt(recipient=recipient, message=message)
         return {"by_reservation": receipts}
+
+    @model_validator(mode="after")
+    def validate_reservation_keys(self) -> Self:
+        for key, receipt in self.by_reservation.items():
+            if key != receipt.message.reservation_id:
+                raise ValueError("Inbox key does not match the message reservation")
+        return self
 
     def accept(self, receipt: Receipt, bookings: Bookings) -> bool:
         if receipt.current_record(bookings) is None:

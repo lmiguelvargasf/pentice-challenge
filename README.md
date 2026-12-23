@@ -72,7 +72,7 @@ curl -i -X PUT "$base/simulation/device" -H 'Content-Type: application/json' \
 curl -i -X POST "$base/bookings" -H 'Content-Type: application/json' \
   -d '{"reservationId":"R234","channel":"email","guest":"jo@example.com"}'
 curl -i -X PUT "$base/bookings/R234/contact" -H 'Content-Type: application/json' \
-  -d '{"channel":"sms","guest":"+14155550123"}'
+  -d '{"channel":"sms","guest":"+14155550123","expectedVersion":0}'
 curl -s "$base/simulation/inbox?channel=email&guest=jo%40example.com"
 curl -s "$base/simulation/inbox?channel=sms&guest=%2B14155550123"
 ```
@@ -87,6 +87,13 @@ the old inbox. The worker moves that same entry when the new device is online.
 updated booking without the code. Repeating the current contact is safe,
 even after acknowledgement. A different contact after acknowledgement returns
 409. An unknown reservation returns 404. An invalid contact returns 422.
+
+To prevent a delayed retry from undoing a newer edit, send `expectedVersion`
+with the PUT. Use the `Contact-Version` response header from
+`GET /bookings/{reservationId}/delivery` or the last successful contact PUT.
+It starts at zero. A stale edit to a different destination returns 409.
+Repeating the current destination leaves the version unchanged. Older clients
+that omit `expectedVersion` keep last-write-wins behavior until acknowledgement.
 
 ### Try the optional pre-arrival checklist
 
@@ -188,7 +195,8 @@ uv run --locked ruff check .
 uv run --locked ruff format --check .
 ```
 
-The tests use temporary files. They cover contact changes during a send or ACK,
+The tests use temporary files. They cover competing edits, timeouts after
+inbox receipt, stale worker scans, contact changes during a send or ACK,
 switching back to an earlier address, concurrent requests, code collisions,
 offline guests, missing or incorrect ACKs, restarts, failed writes, corrupt files
 and log contents. One test fails the server's ACK write after the guest has saved
@@ -277,7 +285,8 @@ sequenceDiagram
   restart acknowledges the existing entry. The simulator holds the booking
   lock while checking the contact version and committing the inbox write.
   Inbox and checklist reads also check that version. Older inbox files load
-  as version zero.
+  as version zero. Startup rejects an inbox entry whose key differs from
+  its reservation ID, since it could otherwise appear twice.
 - File I/O runs off the event loop via `asyncio.to_thread`. Each file has a
   process-local writer lock. Updates flush and sync a temporary file before
   atomic replacement. Readers see a complete snapshot. Invalid JSON stops
@@ -285,9 +294,17 @@ sequenceDiagram
 
 ## NOT BUILT
 
-- No database, external messaging service, separate guest process or UI.
-  The single-entry guarantee applies to the simulated inboxes. Changing the
-  contact cannot undo a previous read or recall a real SMS or email.
+- **One visible entry in the simulator is the limit of this guarantee.**
+  The simulator can move an entry between inboxes. A guest who saw the
+  original code can still use it after a contact change. Real SMS and email
+  already delivered cannot be recalled.
+- No provider is connected or tested. A timeout can mean a provider accepted
+  the send but the response was lost. Retrying can duplicate a message and
+  skipping the retry can lose it. Real delivery needs a provider integration,
+  a way to resolve uncertain sends, and an agreed cutoff for edits, such as
+  before dispatch. Even provider deduplication cannot guarantee exactly one
+  message reaches a person across both channels.
+- No database, separate guest process or UI.
 - No identity documents, ID verification, deposit processing, payment collection
   or proof of completion. The simulation accepts a reviewed flag for each item.
   The host alias and follow-up list are informational. No chat thread, automatic

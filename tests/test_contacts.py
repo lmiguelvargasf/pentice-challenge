@@ -105,6 +105,61 @@ async def test_lost_ack_then_contact_change_preserves_one_receipt_on_restart(
         assert progress.json() == {**review.json(), "deliveryAcknowledged": True}
 
 
+async def test_competing_edits_and_late_retry_cannot_undo_the_latest_contact(client):
+    other = {**EMAIL, "guest": "other@example.com"}
+    for contact in (EMAIL, SMS, other):
+        await configure(client, contact, online=False)
+    await client.post("/bookings", json={"reservationId": "R1", **EMAIL})
+    assert (await client.get(DELIVERY)).headers["Contact-Version"] == "0"
+
+    # Two edits made from the same version. Exactly one can change the address.
+    edits = [{**contact, "expectedVersion": 0} for contact in (SMS, other)]
+    results = await asyncio.gather(*(client.put(CONTACT, json=edit) for edit in edits))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    winner = next(i for i, r in enumerate(results) if r.status_code == 200)
+    first, last = (SMS, other) if winner == 0 else (other, SMS)
+    replay = await client.put(CONTACT, json=edits[winner])
+    assert replay.status_code == 200 and replay.headers["Contact-Version"] == "1"
+
+    changed = await client.put(CONTACT, json={**last, "expectedVersion": 1})
+    assert changed.status_code == 200 and changed.headers["Contact-Version"] == "2"
+    assert (await client.put(CONTACT, json=edits[winner])).status_code == 409
+    assert (await client.get(DELIVERY)).headers["Contact-Version"] == "2"
+
+    await configure(client, last, dropAcks=1)
+    message = await wait_for_message(client, last)
+    assert await inbox(client, EMAIL) == []
+    assert await inbox(client, first) == []
+    assert (await client.get("/" + message["confirmationCode"])).json() == {
+        "reservationId": "R1",
+        **last,
+    }
+
+
+async def test_timeout_after_sms_receipt_retries_the_same_confirmation(
+    client, monkeypatch
+):
+    receive = SimulatedGuests.receive
+    sms_attempts = []
+
+    async def timeout_after_save(self, recipient, message):
+        ack = await receive(self, recipient, message)
+        if recipient.channel == "sms":
+            sms_attempts.append(message.confirmation_code)
+            if len(sms_attempts) == 1:
+                raise TimeoutError("SMS inbox saved the message but the ACK timed out")
+        return ack
+
+    monkeypatch.setattr(SimulatedGuests, "receive", timeout_after_save)
+    await configure(client, EMAIL, dropAcks=100)
+    await client.post("/bookings", json={"reservationId": "R1", **EMAIL})
+    original = await wait_for_message(client, EMAIL, acknowledged=False)
+    assert (await client.put(CONTACT, json=SMS)).status_code == 200
+    assert await wait_for_message(client, SMS) == original
+    assert sms_attempts == [original["confirmationCode"]] * 2
+    assert await inbox(client, EMAIL) == []
+
+
 async def test_invalid_contact_cannot_create_or_redirect_a_booking(client):
     assert (await client.put(CONTACT, json=SMS)).status_code == 404
     await configure(client, EMAIL, online=False)

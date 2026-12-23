@@ -1,3 +1,4 @@
+import json
 import os
 
 import pytest
@@ -50,3 +51,19 @@ async def test_corruption_blocks_startup_instead_of_erasing_data(
         async with running_app():
             pytest.fail("Corrupt state must not be served")
     assert path.read_bytes() == b'{"truncated":'
+
+
+async def test_same_receipt_under_two_reservation_keys_blocks_startup(
+    tmp_path, running_app
+):
+    receipt = {
+        "recipient": {"guest": "ana@example.com", "channel": "email"},
+        "message": {"reservationId": "R1", "confirmationCode": "abc12"},
+    }
+    path = tmp_path / "inboxes.json"
+    original = json.dumps({"by_reservation": {"R1": receipt, "R2": receipt}})
+    path.write_text(original)
+    with pytest.raises(ValidationError, match="reservation"):
+        async with running_app():
+            pytest.fail("A mismatched key could expose a duplicate confirmation")
+    assert path.read_text() == original

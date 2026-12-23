@@ -75,30 +75,34 @@ def create_app(data_dir: Path, *, retry_seconds: float = 1.0) -> FastAPI:
 
     @app.put("/bookings/{reservation_id}/contact", response_model_exclude_none=True)
     async def change_contact(
-        reservation_id: ReservationId, contact: ContactUpdate
+        reservation_id: ReservationId, contact: ContactUpdate, response: Response
     ) -> Booking:
         """Redirect the pending confirmation without issuing a new code."""
 
-        def update(data: Bookings) -> tuple[Booking, bool]:
+        def update(data: Bookings) -> tuple[Booking, int, bool]:
             record = data.find(reservation_id)
             if record is None:
                 raise HTTPException(404, "Booking not found")
             changed = record.change_contact(contact)
-            return record.booking, changed
+            return record.booking, record.contact_version, changed
 
         try:
-            booking, changed = await bookings.update(update)
+            booking, version, changed = await bookings.update(update)
         except ReservationConflict as exc:
             raise HTTPException(409, str(exc)) from exc
         if changed:
             app.state.worker.wake.set()
+        response.headers["Contact-Version"] = str(version)
         return booking
 
     @app.get("/bookings/{reservation_id}/delivery")
-    async def delivery_status(reservation_id: ReservationId) -> DeliveryStatus:
+    async def delivery_status(
+        reservation_id: ReservationId, response: Response
+    ) -> DeliveryStatus:
         record = (await bookings.read()).find(reservation_id)
         if record is None:
             raise HTTPException(404, "Booking not found")
+        response.headers["Contact-Version"] = str(record.contact_version)
         return record.delivery
 
     @app.put("/simulation/device", status_code=204, tags=["simulation"])

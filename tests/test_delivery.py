@@ -18,6 +18,7 @@ async def test_backoff_doubles_then_stays_capped_until_ack(tmp_path, monkeypatch
     guests.settings["sam"] = DeviceSettings(guest="sam", online=False)
     worker = DeliveryWorker(store, guests)
     await store.update(lambda data: data.add(Booking(reservationId="R1", guest="sam")))
+    (code,) = (await store.read()).by_code
 
     async def status():
         record = (await store.read()).find("R1")
@@ -39,6 +40,8 @@ async def test_backoff_doubles_then_stays_capped_until_ack(tmp_path, monkeypatch
         # Prove the worker respects the persisted deadline, even at the cap.
         now = pending.next_attempt_at - timedelta(milliseconds=1)
         assert await worker._dispatch() == pytest.approx(0.001)
+        # An older scan may have selected this code before the first claim.
+        assert await worker._attempt(code) == pending.next_attempt_at
         assert await status() == pending
         now = pending.next_attempt_at
 
@@ -50,6 +53,7 @@ async def test_backoff_doubles_then_stays_capped_until_ack(tmp_path, monkeypatch
     assert done.next_attempt_at is None
     now += timedelta(hours=1)
     await worker._dispatch()
+    assert await worker._attempt(code) is None
     assert await status() == done
 
 

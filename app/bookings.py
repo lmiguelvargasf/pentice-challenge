@@ -58,6 +58,9 @@ class Contact(BaseModel):
 
 class ContactUpdate(Contact):
     channel: Channel
+    expected_version: int | None = Field(
+        default=None, alias="expectedVersion", ge=0, strict=True
+    )
 
 
 @dataclass(frozen=True)
@@ -97,8 +100,15 @@ class Record(BaseModel):
             return False
         if self.delivery.acknowledged:
             raise ReservationConflict("Delivery already acknowledged")
+        if (
+            contact.expected_version is not None
+            and contact.expected_version != self.contact_version
+        ):
+            raise ReservationConflict("Contact version has changed")
 
-        self.booking = self.booking.model_copy(update=contact.model_dump())
+        self.booking = self.booking.model_copy(
+            update={"guest": contact.guest, "channel": contact.channel}
+        )
         self.contact_version += 1
         self.delivery.next_attempt_at = None
         return True
